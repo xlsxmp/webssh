@@ -59,6 +59,8 @@
 set -euo pipefail
 
 WEBSSH_DOWNLOAD_BASE="https://github.com/xlsxmp/webssh/raw/refs/heads/master"
+# xray / caddy 二进制也从同一仓库下载 (xray_linux_<arch>.zip / caddy_linux_<arch>.zip)
+BIN_DOWNLOAD_BASE="${BIN_DOWNLOAD_BASE:-https://github.com/xlsxmp/webssh/raw/refs/heads/master}"
 BINARY="/usr/local/bin/webssh"
 CONFIG_DIR="/etc/webssh"
 STATE_FILE="${CONFIG_DIR}/deploy.env"
@@ -66,6 +68,7 @@ STATE_FILE="${CONFIG_DIR}/deploy.env"
 CADDY_BIN="/usr/local/bin/caddy"
 CADDY_DIR="/etc/caddy"
 CADDYFILE="${CADDY_DIR}/Caddyfile"
+CADDY_ENV_FILE="${CADDY_DIR}/caddy.env"   # 只存 Cloudflare Token, 权限 600
 CADDY_DATA_DIR="/var/lib/caddy"
 MARKER="webssh-vless-caddy"
 
@@ -250,6 +253,33 @@ extract_webssh_zip() {
   rm -rf "$tmp"
 }
 
+# 下载 $1 的 zip 并把其中二进制装到 $2; 失败返回 1 (供官源->自有仓库回退)
+download_bin_zip() {
+  local url="$1" dest="$2" tmp found
+  tmp="$(mktemp -d)"
+  info "下载: ${url}"
+  curl -fsSL --connect-timeout 15 "$url" -o "${tmp}/bin.zip" \
+    || { rm -rf "$tmp"; warn "下载失败: ${url}"; return 1; }
+  unzip -o -q "${tmp}/bin.zip" -d "$tmp" || { rm -rf "$tmp"; warn "解压失败: ${url}"; return 1; }
+  found="$(find "$tmp" -type f -name "$(basename "$dest")" | head -n1)"
+  [[ -n "$found" ]] || found="$(find "$tmp" -type f ! -name "*.zip" ! -name "*.txt" ! -name "*.md" ! -name "*.dat" | head -n1)"
+  [[ -n "$found" && -s "$found" ]] || { rm -rf "$tmp"; warn "zip 里没找到二进制: ${url}"; return 1; }
+  install -m 0755 "$found" "$dest"
+  rm -rf "$tmp"
+}
+
+# 下载 $1 的裸二进制装到 $2; 失败返回 1
+download_bin_raw() {
+  local url="$1" dest="$2" tmp
+  tmp="$(mktemp)"
+  info "下载: ${url}"
+  curl -fsSL --connect-timeout 15 "$url" -o "$tmp" \
+    || { rm -f "$tmp"; warn "下载失败: ${url}"; return 1; }
+  [[ -s "$tmp" ]] || { rm -f "$tmp"; warn "下载文件为空: ${url}"; return 1; }
+  install -m 0755 "$tmp" "$dest"
+  rm -f "$tmp"
+}
+
 install_webssh() {
   info "安装 webssh (改版, 监听 ${WEBSSH_HOST})..."
   local tmp bin
@@ -362,13 +392,23 @@ install_xray() {
   if command -v xray >/dev/null 2>&1; then
     info "检测到已安装 xray: $(command -v xray)"
   else
-    info "未检测到 xray, 开始安装..."
+    info "未检测到 xray, 优先官源安装, 失败回退自有仓库..."
+    local xray_ok=0
     if [[ "$PKG" == "apk" ]]; then
-      apk add --no-cache xray
+      apk add --no-cache xray && xray_ok=1 || true
     else
-      bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
+      bash -c "$(curl -fsSL --connect-timeout 15 https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install && xray_ok=1 || true
     fi
+    if [[ "$xray_ok" -ne 1 ]] || ! command -v xray >/dev/null 2>&1; then
+      warn "官源安装 xray 失败, 改从自有仓库下载"
+      download_bin_zip "${BIN_DOWNLOAD_BASE}/xray_linux_${ARCH}.zip" /usr/local/bin/xray \
+        || { error "xray 官源和自有仓库都下载失败"; exit 1; }
+    fi
+    success "xray 安装完成: $(xray version 2>/dev/null | head -n1)"
   fi
+  # 没有 xray 服务单元时自己建一个 (配置路径在 find_xray_config 后确定, 先用默认路径占位,
+  # configure_xray 前会按实际 XRAY_CONFIG 重写)
+  install_xray_service
 
   find_xray_config
   if [[ -z "$XRAY_CONFIG" ]]; then
@@ -380,6 +420,45 @@ install_xray() {
     info "新建 xray 配置: ${XRAY_CONFIG}"
   else
     info "使用已有 xray 配置: ${XRAY_CONFIG}"
+  fi
+}
+
+install_xray_service() {
+  local cfg="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
+  [[ "$PKG" == "apk" && -z "$XRAY_CONFIG" ]] && cfg="/etc/xray/config.json"
+  if have_systemd; then
+    [[ -f /etc/systemd/system/xray.service ]] && grep -q "xray" /etc/systemd/system/xray.service && return 0
+    cat > /etc/systemd/system/xray.service <<EOF
+[Unit]
+Description=Xray
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -config ${cfg}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+  else
+    [[ -f /etc/init.d/xray ]] && return 0
+    cat > /etc/init.d/xray <<EOF
+#!/sbin/openrc-run
+name="xray"
+description="Xray"
+command="/usr/local/bin/xray"
+command_args="run -config ${cfg}"
+command_background="yes"
+pidfile="/run/xray.pid"
+depend() {
+    need net
+}
+EOF
+    chmod +x /etc/init.d/xray
   fi
 }
 
@@ -526,30 +605,29 @@ install_caddy() {
     fi
     info "现有 Caddy 不带 Cloudflare DNS 插件, 重新下载带插件版..."
   fi
-  local url="https://caddyserver.com/api/download?os=linux&arch=${ARCH}"
-  if [[ "$CERT_MODE" == "dns01" ]]; then
-    url="${url}&p=github.com/caddy-dns/cloudflare"
-    info "下载 Caddy (带 Cloudflare DNS 插件的官方构建版)..."
-  else
-    info "下载 Caddy (官方标准版)..."
+  # 官源优先 (dns01 带插件构建, 其他标准版), 失败回退自有仓库的带插件版
+  local official_url="https://caddyserver.com/api/download?os=linux&arch=${ARCH}"
+  [[ "$CERT_MODE" == "dns01" ]] && official_url="${official_url}&p=github.com/caddy-dns/cloudflare"
+  if ! download_bin_raw "$official_url" "$CADDY_BIN" \
+     || { [[ "$CERT_MODE" == "dns01" ]] \
+          && ! "$CADDY_BIN" list-modules 2>/dev/null | grep -q '^dns.providers.cloudflare$'; }; then
+    warn "官源 Caddy 下载失败或不带插件, 改从自有仓库下载"
+    download_bin_zip "${BIN_DOWNLOAD_BASE}/caddy_linux_${ARCH}.zip" "$CADDY_BIN" \
+      || { error "Caddy 官源和自有仓库都下载失败"; exit 1; }
   fi
-  local tmp; tmp="$(mktemp)"
-  curl -fL --progress-bar "$url" -o "$tmp" || { rm -f "$tmp"; error "Caddy 下载失败: ${url}"; exit 1; }
-  [[ -s "$tmp" ]] || { rm -f "$tmp"; error "Caddy 下载失败或文件为空"; exit 1; }
-  chmod +x "$tmp"
   if [[ "$CERT_MODE" == "dns01" ]] \
-     && ! "$tmp" list-modules 2>/dev/null | grep -q '^dns.providers.cloudflare$'; then
-    rm -f "$tmp"
+     && ! "$CADDY_BIN" list-modules 2>/dev/null | grep -q '^dns.providers.cloudflare$'; then
     error "下载的 Caddy 不带 Cloudflare DNS 插件"
     exit 1
   fi
-  install -m 0755 "$tmp" "$CADDY_BIN"
-  rm -f "$tmp"
   success "Caddy 安装完成: $("$CADDY_BIN" version | head -n1)"
 }
 
 install_caddy_service() {
-  mkdir -p "$CADDY_DATA_DIR"
+  mkdir -p "$CADDY_DIR" "$CADDY_DATA_DIR"
+  # Token 不写进 service 文件 (默认 644, 本机任何用户可读), 单独放 600 的 env 文件
+  ( umask 077; printf 'CLOUDFLARE_API_TOKEN=%s\n' "$CLOUDFLARE_API_TOKEN" > "$CADDY_ENV_FILE" )
+  chmod 600 "$CADDY_ENV_FILE"
   if have_systemd; then
     cat > /etc/systemd/system/caddy.service <<EOF
 # ${MARKER}
@@ -565,7 +643,7 @@ ExecReload=${CADDY_BIN} reload --config ${CADDYFILE} --force
 TimeoutStopSec=5s
 LimitNOFILE=1048576
 Environment=HOME=${CADDY_DATA_DIR}
-Environment=CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN}
+EnvironmentFile=${CADDY_ENV_FILE}
 Restart=on-failure
 RestartSec=5s
 
@@ -588,7 +666,8 @@ export HOME="${CADDY_DATA_DIR}"
 export CERT_MODE="${CERT_MODE}"
 CERT_FILE="${CERT_FILE}"
 KEY_FILE="${KEY_FILE}"
-CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN}"
+[ -f "${CADDY_ENV_FILE}" ] && . "${CADDY_ENV_FILE}"
+export CLOUDFLARE_API_TOKEN
 
 depend() {
     need net
@@ -774,7 +853,7 @@ uninstall() {
     rc-update del caddy default 2>/dev/null || true
     rm -f /etc/init.d/caddy
   fi
-  rm -f "$CADDYFILE"
+  rm -f "$CADDYFILE" "$CADDY_ENV_FILE"
   local latest_bak=""
   latest_bak="$(ls -t "${CADDYFILE}.bak."* 2>/dev/null | head -n1 || true)"
   if [[ -n "$latest_bak" ]]; then
