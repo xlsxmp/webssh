@@ -1,0 +1,2 @@
+ff45008719853fc87d0b00aafa85db8f27385d46971a665c71a8dd5e24f0804b  webssh_linux_amd64
+96b2128821fd8e66fb61d6e4d5d61afb549dfa0eeccfee7e21cf9c244ea9aaa2  webssh_linux_arm64
